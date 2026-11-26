@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triton-kernel-opt"
+version = "0.1.0"
+description = "Triton kernel optimization experiments and multi-level IR compiler analysis"
+requires-python = ">=3.10"
+
+[tool.setuptools.packages.find]
+where = ["src"]
