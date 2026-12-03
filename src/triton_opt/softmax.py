@@ -76,3 +76,64 @@ def single_block_softmax(x: torch.Tensor, return_kernel: bool = False):
         num_warps=num_warps,
     )
     return (out, compiled) if return_kernel else out
+
+
+# =====================================================================
+# 🔴【核心必掌握 3】超长序列分块流式 Online Softmax Kernel（FlashAttention 数学底座）
+# =====================================================================
+@triton.jit
+def _softmax_chunked_online_kernel(
+    x_ptr,
+    out_ptr,
+    stride_xm,
+    stride_om,
+    n_cols,
+    BLOCK_N: tl.constexpr,
+):
+    row_idx = tl.program_id(0)
+    row_x_ptr = x_ptr + row_idx * stride_xm
+
+    # Pass 1：流式分块扫描第 1 遍，在线递推整行全局最大值 m_i 与归一化分母 l_i（零中间显存分配！）
+    m_i = -float("inf")
+    l_i = 0.0
+    for start_n in range(0, n_cols, BLOCK_N):
+        cols = start_n + tl.arange(0, BLOCK_N)
+        mask = cols < n_cols
+        x_tile = tl.load(row_x_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+
+        m_tile = tl.max(x_tile, axis=0)
+        m_new = tl.maximum(m_i, m_tile)
+        # 核心递推公式：发现更大的最大值 m_new 时，将旧累加和 l_i 乘以 exp(m_i - m_new) 折算对齐！
+        l_i = l_i * tl.exp(m_i - m_new) + tl.sum(tl.exp(x_tile - m_new), axis=0)
+        m_i = m_new
+
+    # Pass 2：流式分块扫描第 2 遍，直接用精确的全局 m_i 和 l_i 归一化写回
+    row_out_ptr = out_ptr + row_idx * stride_om
+    for start_n in range(0, n_cols, BLOCK_N):
+        cols = start_n + tl.arange(0, BLOCK_N)
+        mask = cols < n_cols
+        x_tile = tl.load(row_x_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        out_tile = tl.exp(x_tile - m_i) / l_i
+        tl.store(row_out_ptr + cols, out_tile.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+# =====================================================================
+# 🟢【样板包装代码 · 直接复制即可】自适应双路径分发入口
+# =====================================================================
+def online_softmax(x: torch.Tensor, chunk_threshold: int = 8192) -> torch.Tensor:
+    assert x.ndim == 2 and x.is_cuda, "Input must be a 2D CUDA tensor"
+    M, N = x.shape
+    if N <= chunk_threshold:
+        return single_block_softmax(x)
+
+    out = torch.empty_like(x)
+    _softmax_chunked_online_kernel[(M,)](
+        x,
+        out,
+        x.stride(0),
+        out.stride(0),
+        N,
+        BLOCK_N=2048,
+        num_warps=8,
+    )
+    return out
