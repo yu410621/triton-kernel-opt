@@ -3,9 +3,6 @@ import triton
 import triton.language as tl
 
 
-# =====================================================================
-# 🔴【核心必掌握 4】2D 分块矩阵乘 + L2 Swizzling + Epilogue 寄存器融合核心体
-# =====================================================================
 @triton.jit
 def _fused_gemm_body(
     a_ptr, b_ptr, c_ptr, bias_ptr,
@@ -21,13 +18,12 @@ def _fused_gemm_body(
     HAS_BIAS: tl.constexpr,
     FUSE_RELU: tl.constexpr,
 ):
-    # --- 第 1 段：二维块坐标计算与 L2 Cache 分组重排（Swizzling）---
+    # 1. CTA tile coordinate mapping with optional grouped ordering for L2 cache reuse.
     pid = tl.program_id(0)
     num_pid_m = tl.cdiv(M, BLOCK_M)
     num_pid_n = tl.cdiv(N, BLOCK_N)
 
     if SWIZZLE:
-        # 将连续的 Program 排成 GROUP_SIZE_M 行的小组，使相邻 SM 共享相同的 A 行块与 B 列块，提升 L2 命中率
         num_pid_in_group = GROUP_SIZE_M * num_pid_n
         group_id = pid // num_pid_in_group
         first_pid_m = group_id * GROUP_SIZE_M
@@ -35,11 +31,10 @@ def _fused_gemm_body(
         pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
         pid_n = (pid % num_pid_in_group) // group_size_m
     else:
-        # 朴素行优先排布（一次扫完一整行 N 个块，导致 B 列块不断换入换出冲刷 L2 Cache）
         pid_m = pid // num_pid_n
         pid_n = pid % num_pid_n
 
-    # --- 第 2 段：K 维主循环分块累加（Tensor Core 计算核心）---
+    # 2. K-dimension tiled main loop accumulated in FP32 registers.
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
@@ -47,7 +42,6 @@ def _fused_gemm_body(
     a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
     b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
 
-    # 累加器必须用 fp32 驻留寄存器，防止大 K 维乘加精度损失与上溢
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_rem = K - k * BLOCK_K
@@ -57,11 +51,10 @@ def _fused_gemm_body(
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
-    # --- 第 3 段：Epilogue 寄存器级尾声融合（acc 尚未写回慢速 HBM！）---
-    # HAS_BIAS / FUSE_RELU 均为 tl.constexpr 编译期常量，关闭时零运行时分支开销
+    # 3. Compile-time gated register epilogue (1D row-broadcast bias + ReLU) prior to HBM store.
     if HAS_BIAS:
         bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
-        acc = acc + bias[None, :]  # 1D 偏置沿行广播加到 2D 累加器
+        acc = acc + bias[None, :]
     if FUSE_RELU:
         acc = tl.maximum(acc, 0.0)
 
@@ -70,9 +63,6 @@ def _fused_gemm_body(
     tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)
 
 
-# =====================================================================
-# 🟢【样板配置与封装代码 · 直接复制即可】Autotune 包装器与双入口 API
-# =====================================================================
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64, "GROUP_SIZE_M": 8}, num_stages=3, num_warps=8),

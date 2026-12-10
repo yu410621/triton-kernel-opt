@@ -7,6 +7,16 @@ name = "triton-kernel-opt"
 version = "0.1.0"
 description = "Triton kernel optimization experiments and multi-level IR compiler analysis"
 requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "triton",
+    "tabulate",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

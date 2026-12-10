@@ -1,4 +1,3 @@
-# ~/work/triton-kernel-opt/tests/test_inspector.py
 import torch
 import triton
 import triton.language as tl

@@ -19,12 +19,11 @@ def run_bench():
         ms_torch = triton.testing.do_bench(lambda: torch.softmax(x, dim=-1))
         ms_ours = triton.testing.do_bench(lambda: online_softmax(x))
 
-        # 🔴【核心公式必懂】：
-        # 1) Effective BW：统一按算法最小理论读写量 2MN 算（用于横向对比谁跑得快）
+        # Effective BW: normalized against algorithmic minimum traffic (1 read + 1 write = 2MN).
         eff_bw_torch = 2.0 * M * N * elem_bytes / (ms_torch * 1e-3) / 1e9
         eff_bw_ours = 2.0 * M * N * elem_bytes / (ms_ours * 1e-3) / 1e9
 
-        # 2) Hardware BW：按我们的内核实际发生的 DRAM 搬运字节数算（N<=8192 为 2MN，N>8192 分块两遍为 3MN）
+        # Hardware BW: actual kernel memory traffic (2MN for single-block, 3MN for 2-pass chunked).
         hw_factor = 2.0 if N <= 8192 else 3.0
         hw_bw_ours = hw_factor * M * N * elem_bytes / (ms_ours * 1e-3) / 1e9
 

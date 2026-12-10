@@ -1,4 +1,7 @@
 __pycache__/
+*.py[cod]
 *.egg-info/
-.pytest_cast/
+.pytest_cache/
+build/
+dist/
 ir_artifacts/
