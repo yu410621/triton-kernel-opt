@@ -20,6 +20,8 @@ def test_inspect_and_dump(tmp_path):
     stats = inspect_and_dump(compiled, out_dir=str(tmp_path), prefix="copy")
     assert stats.n_regs > 0
     assert stats.n_spills == 0
+    assert stats.cubin_stack_bytes == 0
+    assert stats.cp_async_count >= 0
     assert stats.shared_bytes >= 0
-    for ext in ("ttir", "ttgir", "llir", "ptx"):
+    for ext in ("ttir", "ttgir", "llir", "ptx", "cubin"):
         assert (tmp_path / f"copy.{ext}").is_file()
