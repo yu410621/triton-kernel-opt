@@ -1730,8 +1730,8 @@ $L__tmp6:
 $L__func_end0:
                                         // -- End function
 }
-	.file	1 "/home/li/work/triton-kernel-opt/src/triton_opt/fused_gemm.py"
-	.file	2 "/home/li/work/venv-ai/lib/python3.12/site-packages/triton/language/standard.py"
+	.file	1 "src/triton_opt/fused_gemm.py"
+	.file	2 "site-packages/triton/language/standard.py"
 	.section	.debug_abbrev
 	{
 .b8 1                                   // Abbreviation Code
