@@ -1,129 +1,280 @@
 # triton-kernel-opt
 
-基于 OpenAI Triton 官方算子写法（Online Softmax 与 Grouped GEMM）整理的算子融合练习与编译产物剖析仓库。主要在本机 RTX 4080 SUPER 上对比访存受限算子与计算受限算子的融合效果，并通过导出 `ttir / ttgir / llir / ptx / cubin` 观察软件流水线（`num_stages`）、共享内存硬上限、物理寄存器溢出（`cuobjdump`）以及 L2 缓存分组重排与矩阵规模的关系。
+在 RTX 4080 SUPER 上用 Triton 写的两个融合算子：Softmax（访存受限）和 FP16 GEMM + Bias + ReLU 尾声（计算受限）。每个 kernel 都逐级导出 `ttir → ttgir → llir → ptx → cubin`，再用 IR、PTX 指令统计和 `cuobjdump` 核对流水线、寄存器、共享内存和 L2 复用对性能的实际影响。
 
-说明：工程脚手架与初版代码在 AI 辅助下搭建，受控基线设计、交错测速、`cuobjdump` 资源核对与结论整理均在本机实测完成。
+> 工程脚手架与初版代码借助 AI 生成；受控基线设计、交错测速、`cuobjdump` 资源核对和结论整理在本机完成。
 
-## 实验环境与目录结构
+## 概览
 
-本机环境：
-- GPU：NVIDIA GeForce RTX 4080 SUPER（Ada `sm_89`，80 SMs，16 GB GDDR6X 理论带宽 736.0 GB/s，片上 L2 Cache 64 MiB）
-- 算力基线：公版 Boost 2550 MHz 下 FP16 Tensor Core（FP32 累加）标称峰值为 104.4 TFLOPS；本机非公版卡实测满载 Boost 频率约 2820 MHz（按 `80 SM * 4 TC * 128 FLOPs/clk` 换算动态峰值约 115.5 TFLOPS）
-- 软件版本：Ubuntu 24.04，Driver 595.99.02，Python 3.12，PyTorch 2.11.0+cu128，Triton 3.6.0
+| 项 | 内容 |
+| :--- | :--- |
+| 算子 | 融合 Softmax（单块寄存器版 + 两遍 Online 版）；FP16 GEMM + Bias + ReLU 尾声 |
+| 优化手段 | 寄存器内归约、尾声融合、`GROUP_SIZE_M` L2 分组、`num_stages` 软件流水、autotune |
+| 分析手段 | 五级产物导出、PTX 指令统计、`cuobjdump -res-usage`、寄存器 / 共享内存 / 占用率推算 |
+| 测试 | 29 个 pytest：非 2 的幂、非对齐尺寸、128K 长序列 |
+| 结果 | Softmax（N ≤ 8192）比 `torch.softmax` 快 1.06–1.25×；GEMM 4096³ 达到 **102.4 TFLOPS**（当前频率下峰值的 88.7%）；尾声融合 1.10–1.33× |
 
-目录结构：
-- `src/triton_opt/softmax.py`：`N <= 8192` 单块寄存器融合 Softmax 与 `N > 8192` 两遍流式分块 Online Softmax
-- `src/triton_opt/fused_gemm.py`：带 `GROUP_SIZE_M` L2 分组重排与可选 `Bias + ReLU` 寄存器尾声的 2D 分块 FP16 GEMM（含 `@triton.autotune` 与固定参数两个入口）
-- `src/triton_opt/ir_inspector.py`：导出 `ttir / ttgir / llir / ptx / cubin`，统计 PTX `cp.async` 指令数并调用 `cuobjdump -res-usage` 读取 `.cubin` 栈帧大小
-- `tests/`：29 项 `pytest` 精度测试（覆盖非 2 幂次、非对齐矩阵尺寸与 128K 长序列）
-- `benchmarks/`：`bench_softmax.py`、`bench_gemm.py`、`ablation_ir.py` 及 MLIR Pass 日志导出脚本
+**技术栈**
 
-## 运行方式
+| 类别 | 使用 |
+| :--- | :--- |
+| 语言 | Python 3.12、Triton DSL |
+| 编译栈 | Triton 3.6.0：TTIR / TTGIR（MLIR）→ LLVM IR → NVPTX → `ptxas` |
+| 运行时 | PyTorch 2.11.0+cu128、CUDA Graph |
+| 分析 | `triton.testing.do_bench` / `do_bench_cudagraph`、`cuobjdump -res-usage`、PTX 文本统计、`nvidia-smi` |
+| 测试 | pytest |
+| 硬件 | RTX 4080 SUPER（Ada，`sm_89`） |
+
+## 编译流程与产物
+
+```mermaid
+flowchart LR
+  P["@triton.jit<br/>Python kernel"] --> TTIR["TTIR<br/>块级张量，硬件无关"]
+  TTIR -->|"ConvertTritonToTritonGPU<br/>AccelerateMatmul<br/>Pipeline"| TTGIR["TTGIR<br/>blocked / mma / shared<br/>布局 + 多级缓冲"]
+  TTGIR --> LLIR["LLVM IR<br/>NVVM intrinsic"]
+  LLIR -->|"NVPTX 后端"| PTX["PTX<br/>mma.sync / ldmatrix / cp.async"]
+  PTX -->|"ptxas"| CUBIN["cubin<br/>寄存器 / 栈帧 / 共享内存"]
+```
+
+| 产物 | 看什么 | 怎么看 |
+| :--- | :--- | :--- |
+| `ttir` | `tt.load` / `tt.dot` 的块形状 | 文本 |
+| `ttgir` | 布局（`#blocked` / `#mma` / `#shared`）、流水缓冲深度（`memdesc<N x ...>`） | 文本 |
+| `ptx` | `cp.async`、`mma.sync`、`ldmatrix`、`shfl.sync` 条数 | `ir_inspector.py` 统计 |
+| `cubin` | REG / STACK / SHARED | `cuobjdump -res-usage` |
+
+`docs/ir/` 里放了几份有代表性的产物：`gemm_w4_s3.{ttir,ttgir,ptx}`、`gemm_s1_bm128.ttgir`（无流水）、`gemm_s3_bm128.ttgir`（3 级流水）。完整产物由 `ablation_ir.py` 生成到 `ir_artifacts/`，不入库。
+
+## GEMM kernel 结构
+
+```mermaid
+flowchart LR
+  A["pid → (pid_m, pid_n)<br/>GROUP_SIZE_M 分组发射"] --> B["K 循环<br/>cp.async 预取<br/>→ 共享内存多级缓冲<br/>ldmatrix → mma.sync m16n8k16"]
+  B --> C["尾声（寄存器内）<br/>+ bias → ReLU → 转 fp16"]
+  C --> D["写回显存一次"]
+```
+
+## 目录结构
+
+```text
+triton-kernel-opt/
+├── src/triton_opt/
+│   ├── softmax.py             # 单块融合 Softmax（N ≤ 8192）+ 两遍 Online Softmax
+│   ├── fused_gemm.py          # FP16 GEMM：L2 分组 + Bias/ReLU 尾声；autotune 与固定参数两个入口
+│   └── ir_inspector.py        # 导出五级产物、统计 cp.async、读取 cubin 栈帧
+├── tests/                     # 29 个 pytest
+├── benchmarks/
+│   ├── bench_softmax.py       # Softmax 带宽对比
+│   ├── bench_gemm.py          # GEMM 与尾声融合受控对比
+│   ├── ablation_ir.py         # 流水级数 / 寄存器溢出 / L2 分组消融
+│   ├── sweep_softmax_long.py  # 长序列：并发行数与 L2 复用
+│   └── dump_*.py              # IR 与 Pass 日志导出
+└── docs/ir/                   # 精选 ttir / ttgir / ptx 样例
+```
+
+## 运行
 
 ```bash
-pip install -e .
-pytest -v
+pip install -e ".[dev]"
+pytest -q                                  # 29 项
 
 python3 benchmarks/bench_softmax.py
 python3 benchmarks/bench_gemm.py
-python3 benchmarks/ablation_ir.py
+python3 benchmarks/ablation_ir.py          # 产物写到 ir_artifacts/
+python3 benchmarks/sweep_softmax_long.py
 ```
 
-## 实验结果与分析
+## 测试环境
 
-### 1. 自适应分块 Softmax（访存受限）
+- GPU：RTX 4080 SUPER（`sm_89`）
+  - 80 个 SM；每 SM 65,536 个 32 位寄存器、最多 48 个 warp、100 KB 共享内存（单 block 最多 99 KB）
+  - L2 64 MiB；GDDR6X 带宽 736 GB/s
+- 峰值：FP16 Tensor Core（FP32 累加）每 SM 4 个 Tensor Core × 128 FLOP/clk
+  - 公版 2550 MHz 对应 104.4 TFLOPS；
+  - 本卡在每组测试结束后用 `nvidia-smi` 采样到的 SM 频率最高 2820 MHz，对应 115.5 TFLOPS。
+- 软件：Ubuntu 24.04、Driver 595.99.02、Python 3.12、PyTorch 2.11.0+cu128、Triton 3.6.0
+- 计时：
+  - 默认 `do_bench`，每次迭代前清 L2，测的是冷缓存；
+  - 512 / 1024 的 GEMM 单次只有几十 us，改用 `do_bench_cudagraph` 去掉 Python 启动开销，它不清 L2，属于热缓存；
+  - 没有锁频，靠交错测量和取中位数降低频率漂移的影响。
 
-所有配置均使用 `triton.testing.do_bench`（每次迭代间自动冲刷 L2 缓存）测量冷显存访问耗时。
-- `EffBW`：统一按算法最小理论读写量 `2MN`（1 读 1 写）折算有效带宽，用来横向比较快慢；
-- `Nominal 2/3MN BW`：单块路径按 `2MN`、两遍分块路径按名义 `3MN`（2 读 1 写）折算。
+## 性能结果
 
-| Shape (FP16) | Path | Naive(us) | Torch(us) | Ours(us) | vs Torch | Torch EffBW | Ours EffBW (%736GB/s) | Nominal 2/3MN BW |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
-| 4096x1024 | Single(2MN) | 72.6 | 39.1 | 31.4 | 1.25x | 428.6 | 534.5 (72.6%) | 534.5 |
-| 4096x2048 | Single(2MN) | 120.0 | 72.4 | 61.8 | 1.17x | 463.4 | 542.6 (73.7%) | 542.6 |
-| 4096x4096 | Single(2MN) | 271.4 | 140.9 | 118.2 | 1.19x | 476.4 | 567.7 (77.1%) | 567.7 |
-| 4096x8192 | Single(2MN) | 868.1 | 252.5 | 237.6 | 1.06x | 531.5 | 564.9 (76.8%) | 564.9 |
-| 4096x16384 | Chunked(3MN) | 1838.9 | 476.6 | 476.6 | 1.00x | 563.2 | 563.2 (76.5%) | 844.8 |
-| 4096x32768 | Chunked(3MN) | 3559.4 | 945.4 | 1126.6 | 0.84x | 567.9 | 476.5 (64.7%) | 714.8 |
-| 4096x65536 | Chunked(3MN) | 7100.6 | 1853.1 | 2693.0 | 0.69x | 579.4 | 398.7 (54.2%) | 598.1 |
+### 1. Softmax（M = 4096，FP16）
 
-几点说明：
-- 在 `N <= 8192` 的单块区间，每个 CTA 把一整行读进寄存器做完归约（PTX `shfl.sync.bfly.b32`）后直接写回，把未融合 5 步写法的约 `8MN` 显存访问压到 `2MN`，耗时优于 `torch.softmax`（`1.06x–1.25x`），最高有效带宽约 567.7 GB/s（理论峰值的 77.1%）。
-- 超过 8192 后切入两遍流式 Online Softmax（Pass 1 用 `l_i = l_i * exp(m_i - m_new) + sum(...)` 同步维护最大值与分母，Pass 2 归一化写回），解决了超长序列单块寄存器/SRAM 装不下的容量问题；但由于目前 `grid = (M,)` 仍由单个 CTA 在循环里串行扫完一整行的所有 `BLOCK_N=2048` 分块，在 `N = 32768 / 65536` 时比 `torch.softmax` 慢 16%–31%。
-- `4096x16384` 一行的名义 `3MN` 带宽算出来是 `844.8 GB/s`（高于 `736 GB/s` 显存上限），并不是突破了硬件带宽，而是该尺寸总大小 128 MB（单行 32 KB），同一 CTA 在 Pass 2 重读该行时部分命中了片上 64 MiB L2 Cache，实际发生的 GDDR6X 流量小于 `3MN`；扩到 `4096x65536`（总张量 512 MB 冲刷 L2）后回落到 598.1 GB/s。
+| N | 路径 | 朴素 5 个 kernel (us) | torch (us) | 本项目 (us) | 对比 torch | 有效带宽 GB/s（占 736） |
+| --: | :-- | --: | --: | --: | --: | --: |
+| 1024 | 单块 | 72.6 | 39.1 | 31.4 | 1.25× | 534.5（72.6%） |
+| 2048 | 单块 | 120.0 | 72.4 | 61.8 | 1.17× | 542.6（73.7%） |
+| 4096 | 单块 | 271.4 | 140.9 | 118.2 | 1.19× | 567.7（77.1%） |
+| 8192 | 单块 | 868.1 | 252.5 | 237.6 | 1.06× | 564.9（76.8%） |
+| 16384 | 两遍 | 1838.9 | 476.6 | 476.6 | 1.00× | 563.2（76.5%） |
+| 32768 | 两遍 | 3559.4 | 945.4 | 1126.6 | 0.84× | 476.5（64.7%） |
+| 65536 | 两遍 | 7100.6 | 1853.1 | 2693.0 | 0.69× | 398.7（54.2%） |
 
-### 2. 2D 分块 FP16 GEMM 与尾声融合受控对照（计算受限）
+有效带宽统一按最小流量 2MN（读一次、写一次）折算，方便横向比较。
 
-小尺寸（`512 / 1024`，单次耗时 6–34 us）采用 `do_bench_cudagraph` 剥离 Python 启动开销；为了把“尾声融合本身的收益”和“Triton GEMM 与 cuBLAS 的主核速度差异”拆开，表中单独增加了 `Triton+Unfused Epi`（同一个 Triton GEMM 核输出后接 PyTorch 的 `+ bias` 和 `relu`）做受控对比：
+### 2. GEMM + 尾声融合（FP16 输入，FP32 累加）
 
-`[GPU Clock] Observed active SM Boost Clock: 2820 MHz (nominal 2550 MHz = 104.4 TF; @ 2820 MHz hardware peak = 115.5 TF)`
+| M=N=K | cuBLAS | Triton | cuBLAS + bias + relu（3 个 kernel） | Triton + 分开的 bias / relu | Triton 融合尾声 | 纯融合收益 | 对比 PyTorch |
+| :-- | :-- | :-- | --: | --: | :-- | --: | --: |
+| 512（CG） | 5.6 us / 48.0 TF | 8.1 us / 33.0 TF | 8.5 us | 11.0 us | 8.3 ± 0.0 us / 32.4 TF | 1.33× | 1.02× |
+| 1024（CG） | 28.1 us / 76.5 TF | 28.2 us / 76.2 TF | 33.7 us | 33.8 us | 29.3 ± 0.1 us / 73.4 TF | 1.15× | 1.15× |
+| 2048 | 213.2 us / 80.6 TF | 186.5 us / 92.1 TF | 231.3 us | 205.9 us | 186.7 ± 4.3 us / 92.0 TF | 1.10× | 1.24× |
+| 4096 | 1437.0 us / 95.6 TF | 1345.8 us / 102.1 TF | 1550.0 us | 1471.7 us | 1342.0 ± 19.5 us / 102.4 TF | 1.10× | 1.15× |
 
-| M=N=K | cuBLAS GEMM | Triton GEMM | cuBLAS+Bias+ReLU | Triton+Unfused Epi | Triton Fused Epi | Pure Epi Gain | vs PyTorch |
-| :--- | :--- | :--- | ---: | ---: | :--- | ---: | ---: |
-| 512x512x512 (CG) | 5.6 us (48.0 TF) | 8.1 us (33.0 TF) | 8.5 us | 11.0 us | 8.3 ± 0.0 us (32.4 TF) | 1.33x | 1.02x |
-| 1024x1024x1024 (CG) | 28.1 us (76.5 TF) | 28.2 us (76.2 TF) | 33.7 us | 33.8 us | 29.3 ± 0.1 us (73.4 TF) | 1.15x | 1.15x |
-| 2048x2048x2048 | 213.2 us (80.6 TF) | 186.5 us (92.1 TF) | 231.3 us | 205.9 us | 186.7 ± 4.3 us (92.0 TF) | 1.10x | 1.24x |
-| 4096x4096x4096 | 1437.0 us (95.6 TF) | 1345.8 us (102.1 TF) | 1550.0 us | 1471.7 us | 1342.0 ± 19.5 us (102.4 TF) | 1.10x | 1.15x |
+- CG：用 CUDA Graph 计时（热缓存）。
+- “纯融合收益”是同一个 Triton GEMM 核分开做尾声与融合尾声的对比，排除了 Triton 主核和 cuBLAS 本身的速度差。
 
-几点说明：
-- 单独看纯尾声融合（`Triton+Unfused Epi` vs `Triton Fused Epi`）：在 FP32 累加器写回显存前原地完成 `Bias + ReLU`，省去了两次额外逐元素 Kernel 与中间结果读写。在 `512` 上从 `11.0 us` 降到 `8.3 us`（`1.33x`），`1024` 上从 `33.8 us` 降到 `29.3 us`（`1.15x`），`4096` 上省掉约 `130 us`（`1.10x`）。随着矩阵增大，主循环计算按 $O(N^3)$ 增长而尾声访存按 $O(N^2)$ 增长，融合占比自然下降。
-- 在 `2048` 和 `4096` 上，相对 `PyTorch (cuBLAS+Bias+ReLU)` 的总加速比（`1.24x` / `1.15x`）里同时包含了“该形状下 autotune 选出的 Triton GEMM 主核比默认 cuBLAS 略快”和“尾声融合”两部分因素。`4096` 实测 `102.4 TF` 约为当前 2820 MHz 动态运行频率下理论峰值（115.5 TF）的 88.7%。
+### 3. 编译器消融（4096³）
 
-### 3. 编译器流水线、寄存器溢出与 L2 Swizzling 消融
+**A. 软件流水级数**（128×128×32，`num_warps=8`）
 
-#### 实验 A：软件流水线级数（`num_stages`，固定 `4096^3, 128x128x32, num_warps=8`）
+| num_stages | ttgir 中的流水缓冲 | 报告的共享内存 | PTX cp.async 行数 | 寄存器 / 线程 | CTA / SM | 耗时 | TFLOPS |
+| --: | :-- | :-- | --: | --: | --: | --: | --: |
+| 1 | 无（8 + 8 KB 中转） | 32.0 KB | 0 | 128 | 2 | 1.714 ms | 80.2 |
+| 2 | 1 × 16 KB | 32.0 KB | 14 | 128 | 2 | 1.509 ms | 91.1 |
+| 3 | 2 × 16 KB | 32.0 KB | 20 | 156 | 1 | 1.461 ms | 94.0 |
+| 4 | 3 × 16 KB | 48.0 KB | 26 | 156 | 1 | 1.455 ms | 94.4 |
+| 5 | 4 × 16 KB | 64.0 KB | 32 | 156 | 1 | 1.459 ms | 94.2 |
 
-| num_stages | Shared Mem | PTX cp.async | n_regs | Stack Frame(B) | Latency | TFLOPS |
-| ---: | :--- | ---: | ---: | ---: | :--- | ---: |
-| 1 | 32.0 KB | 0 | 128 | 0 | 1.714 ms | 80.2 |
-| 2 | 32.0 KB | 14 | 128 | 0 | 1.509 ms | 91.1 |
-| 3 | 32.0 KB | 20 | 156 | 0 | 1.461 ms | 94.0 |
-| 4 | 48.0 KB | 26 | 156 | 0 | 1.455 ms | 94.4 |
-| 5 | 64.0 KB | 32 | 156 | 0 | 1.459 ms | 94.2 |
+- “PTX cp.async 行数”是 PTX 里所有含 `cp.async` 的静态指令行，包括拷贝本身和 commit / wait。例如 3 级时是 12 条拷贝加 8 条 commit / wait。
+- CTA / SM 按寄存器推算：寄存器按每线程 8 个一组分配，每 SM 共 65,536 个。
 
-`num_stages=1` 时 PTX 中没有 `cp.async` 指令，访存与计算同步串行；升到 `3` 级流水后编译器生成 20 条 `cp.async` 异步预取指令将下一轮分块直接搬入 Shared Memory 多缓冲队列，吞吐提升约 17.2%（`80.2 -> 94.0 TF`）。`stages >= 3` 后由于单 CTA 已占用 `256 * 156 = 39,936` 个寄存器（单 SM 总量为 65,536，只能驻留 1 个 CTA），共享内存从 32 KB 涨到 64 KB 不会进一步减少驻留 CTA 数，吞吐基本持平。
+**B. 寄存器、溢出与共享内存上限**
 
-#### 实验 B：寄存器占用、片外栈帧溢出与 99 KB 共享内存上限
+| 场景 | 配置 | 共享内存 | 寄存器 / 线程 | 每 CTA 寄存器 | CTA / SM | 溢出 | TFLOPS |
+| :--- | :--- | :-- | --: | --: | --: | :-- | :-- |
+| 基线 | 128×128×32，w=8，s=3 | 32 KB | 156 | 40,960 | 1 | 0 | 94.8 |
+| warp 减半 | 128×128×32，w=4，s=3 | 32 KB | 252 | 32,768 | 2 | 0 | 99.0 |
+| 超大 tile | 256×256×64，w=4，s=2 | 64 KB | 40 | 5,120 | 1 | 2722 word，栈帧 10,888 B | 2.3 |
+| 超出共享内存上限 | 256×256×64，w=4，s=3 | 需要 128 KB | — | — | — | — | 编译期 `OutOfResources` |
 
-| Case | Config | Shared Mem | n_regs | n_spills(words) | cubin STACK | TFLOPS / Status |
-| :--- | :--- | :--- | ---: | ---: | ---: | :--- |
-| Baseline (1 CTA/SM, 8 warps) | 128x128x32 (w=8, s=3) | 32.0 KB | 156 | 0 | 0 B | 94.8 |
-| Fewer Warps (2 CTA/SM, 8 warps) | 128x128x32 (w=4, s=3) | 32.0 KB | 252 | 0 | 0 B | 99.0 |
-| Heavy Spill (Huge Tile) | 256x256x64 (w=4, s=2) | 64.0 KB | 40 | 2722 | 10888 B | 2.3 |
-| Exceed 99KB SRAM Limit | 256x256x64 (w=4, s=3) | > 99 KB | N/A | N/A | N/A | `ERR: OutOfResources` |
+- 基线和 warp 减半两行，每个 SM 上驻留的 warp 数都是 8。
+- 基线这一行和表 A 里 3 级流水是同一个配置，两次测量分别是 94.8 和 94.0 TF，可以当作测量波动的参考。
 
-用 `cuobjdump -res-usage` 核对第 3 行生成的 `ir_artifacts/gemm_spill_256.cubin` 输出如下：
+`cuobjdump -res-usage` 核对超大 tile 那一行（`gemm_spill_256.cubin`）：
+
 ```text
 Function _fused_gemm_body:
  REG:40 STACK:10888 SHARED:0 LOCAL:0 CONSTANT[0]:424 TEXTURE:0 SURFACE:0 SAMPLER:0
 ```
 
-几点说明：
-- `w=8` 与 `w=4` 的占用率与寄存器复用对比：`w=8`（256 线程）每 CTA 需 `156 * 256 = 39,936` 个寄存器，单 SM 放 1 个 CTA（共 8 个驻留 Warp）；切成 `w=4`（128 线程）后每线程用 `252` 个寄存器（未超 255 上限，0 溢出），按硬件粒度对齐后每 CTA 占 `32,768` 个寄存器和 `32 KB` 共享内存，单 SM 刚好能同时放下 2 个 CTA（`32768 * 2 = 65536` 寄存器、`64 KB <= 100 KB` 共享内存，驻留总 Warp 数同样是 8 个），但每个 Warp 负责的输出子块大了一倍，寄存器内数据复用更高，吞吐升至 99.0 TF。
-- `Heavy Spill` 行的 `REG:40 STACK:10888`：把分块扩到 `256x256x64 (w=4)` 时，`256*256` 个 FP32 累加器平摊给 128 个线程，单线程仅累加器就要 512 个寄存器，远超单线程 255 个物理寄存器的硬件上限。`ptxas` 无法在寄存器内完成分配，将大批数据回退至片外 Local Memory 的 `10,888 B` 栈帧（对应 Triton `n_spills = 2722` 个 4 字节 word，`ptxas -v` 显示约 2.4 万字节 spill load/store），只留 40 个活跃工作寄存器；同时 64 KB 共享内存又把驻留卡在 1 CTA/SM 无法靠切块掩盖显存延迟，吞吐跌至 2.3 TF。再把 `num_stages` 加到 3 则超出 RTX 4080S 单块 99 KiB 动态共享内存上限，编译期直接报 `OutOfResources`。
+**C. L2 分组（`GROUP_SIZE_M=8` 对比行优先，交错测 5 轮取中位数）**
 
-#### 实验 C：L2 Cache Swizzling 与 64 MiB L2 容量关系（交错测量取中位数）
+| 矩阵 | B 的大小 | B 能否留在 L2 | 行优先 (TF) | 分组 (TF) | 收益 |
+| :-- | --: | :-- | --: | --: | --: |
+| 4096² | 32 MiB | 能 | 94.2 | 94.4 | +0.2% |
+| 8192² | 128 MiB | 不能 | 91.8 | 95.4 | +3.9% |
+| 12288² | 288 MiB | 不能 | 78.7 | 96.7 | +22.9% |
 
-| Matrix Size | No Swizzle (TF) | Swizzle=8 (TF) | Gain |
-| :--- | ---: | ---: | ---: |
-| 4096x4096 (A+B=64MB) | 94.2 | 94.4 | +0.2% |
-| 8192x8192 (A+B=256MB) | 91.8 | 95.4 | +3.9% |
-| 12288x12288 (A+B=576MB) | 78.7 | 96.7 | +22.9% |
+## 关键问题与分析
 
-交错测量消除了先后运行的温度/频率漂移后，规律与 RTX 4080S 的 64 MiB L2 容量完全吻合：`4096x4096` 下 A、B 两张 FP16 矩阵合计正好 64 MB，基本能直接留在 L2 内，因此行优先和分组重排几乎没有差别（`+0.2%`）；当矩阵增大到 `8192`（256 MB）和 `12288`（576 MB，远超 64 MB L2）时，朴素行优先一次横扫整行所有列块会把 L2 反复冲刷，吞吐掉到 78.7 TF，而 `GROUP_SIZE_M=8` 让并发 SM 聚成二维小块共享 A 行与 B 列，保持在 96.7 TF（`+22.9%`）。
+<details>
+<summary><b>1. 单块 Softmax：显存流量从 8MN 降到 2MN</b></summary>
 
-## 本仓库 GEMM 内核的 `ttir -> ttgir` 降级片段对照
+- 朴素写法是 5 个 kernel（max、减、exp、sum、除），共读 5MN、写 3MN。
+- 融合后一个 CTA 处理一整行：整行留在寄存器里做 max / sum 归约（PTX 中是 `shfl.sync.bfly`），只读一次、写一次。
+- N ≤ 8192 时比 `torch.softmax` 快 1.06–1.25×，有效带宽 534–568 GB/s，达到峰值的 73–77%。
 
-从 `ablation_ir.py` 导出的 `ir_artifacts/gemm_w4_s3.{ttir,ttgir}` 中截取主循环 `tt.dot` 前后的真实变化：
+</details>
 
-1. `ttir` 层（硬件无关块级张量，无 Warp / Shared Memory 概念；跨架构路线如 `triton-shared` 即在此层对接 `MLIR Linalg`）：
+<details>
+<summary><b>2. 长序列 Softmax 慢在哪：第二遍读没命中 L2</b></summary>
+
+- 现象：N = 16384 时和 torch 持平；N = 32768 / 65536 时分别慢 1.19× / 1.45×。
+- 不是并行度问题：`grid = (M,)` 有 4096 个 CTA，是 SM 数的 51 倍。
+- 用流量算一笔账：
+  - 两遍算法每行读两次、写一次，名义流量 3MN；
+  - torch 在这个区间按 2MN 折算的有效带宽是 568–579 GB/s，说明它重读的那部分基本落在 L2；
+  - 本项目在 65536 时慢 1.45×，接近 3MN / 2MN = 1.5 的上限，由此推断第二遍读基本都打到了显存（没有 Nsight Compute，DRAM 字节数未直接测量）。
+- 为什么没命中：
+  - 每个 CTA 8 个 warp，寄存器不卡的情况下每 SM 最多放 6 个 CTA，全卡大约 480 行同时在处理；
+  - N = 65536 时一行 128 KB，480 行约 60 MiB，正好把 64 MiB 的 L2 填满，第一遍读进来的数据等不到第二遍就被挤出去；
+  - N = 16384 时只有约 15 MiB，重读能命中 L2。所以那一行按 3MN 算出来的名义带宽是 844.8 GB/s，超过了 736 GB/s 的显存上限。
+- 验证：`sweep_softmax_long.py` 加大 `num_warps`（减少每 SM 的 CTA 数，也就减少同时在处理的行数），观察 65536 的耗时是否向 torch 靠拢。
+
+</details>
+
+<details>
+<summary><b>3. 尾声融合：收益随矩阵变大而下降</b></summary>
+
+- 同一个 Triton GEMM 核，把 bias / relu 分成两个额外 kernel，和在寄存器里做完再写回相比：512 快 1.33×，1024 快 1.15×，2048 / 4096 快 1.10×。
+- 原因：主循环是 O(N³)，尾声只有 O(N²)，矩阵越大尾声占比越小。4096 上省掉约 130 us。
+- 2048 / 4096 对 PyTorch 的 1.24× / 1.15× 里，还包含 autotune 针对这几个形状选出的主核比 cuBLAS 默认选核快的部分，不代表 Triton 普遍比 cuBLAS 快。
+
+</details>
+
+<details>
+<summary><b>4. 软件流水：宁可只留 1 个 CTA，也要多级缓冲</b></summary>
+
+- 1 级：PTX 里没有 `cp.async`，加载和计算串行，只有 80.2 TF。
+- 2 级到 3 级：
+  - 寄存器从每线程 128 个涨到 156 个，每 SM 从 2 个 CTA 降到 1 个；
+  - 吞吐反而从 91.1 升到 94.0 TF。
+  - 说明隐藏访存延迟主要靠单 CTA 内的多级缓冲，而不是多 CTA 并发。
+- 3 级以后已经是 1 CTA / SM，共享内存从 32 KB 涨到 64 KB 不再影响驻留，吞吐持平。
+- 1、2、3 级报告的共享内存都是 32 KB，但 1、2 级给 A、B 分块用的共享内存只有 16 KB。多出来的来自尾声的 `convert_layout`：128×128 的 fp16 结果要从 `#mma` 布局转成 `#blocked` 布局才能合并写回，中转需要 32 KB 共享内存。
+
+</details>
+
+<details>
+<summary><b>5. warp 减半反而更快：每个 warp 的输出块更大，寄存器复用更高（表 B 前两行）</b></summary>
+
+| | w = 8 | w = 4 |
+| :--- | :--- | :--- |
+| 寄存器 / 线程 | 156（按 160 分配） | 252（≤ 255，无溢出；按 256 分配） |
+| 每 CTA 寄存器 | 40,960 | 32,768 |
+| CTA / SM（驻留 warp） | 1（8 个） | 2（8 个） |
+| `#mma` warpsPerCTA | [2, 4]，每 warp 算 64×32 | [2, 2]，每 warp 算 64×64 |
+| TFLOPS | 94.8 | 99.0 |
+
+两种配置驻留的 warp 数一样，区别在每个 warp 负责的输出块大了一倍，寄存器里的数据复用更高。
+
+</details>
+
+<details>
+<summary><b>6. tile 开太大：寄存器溢出到 local memory，吞吐跌到 2.3 TF</b></summary>
+
+- 256×256 的 FP32 累加器分给 128 个线程，每个线程光累加器就要 512 个寄存器，远超单线程 255 个的上限。
+- `cuobjdump` 显示 REG:40、STACK:10888，正好等于 Triton 报告的 2722 个溢出 word × 4 B。LLVM IR 里没有 `alloca`，所以栈帧全部来自 `ptxas` 寄存器分配时的溢出。
+- 累加器在 local memory 里来回搬，吞吐掉到 2.3 TF。
+- 同一配置把流水加到 3 级，需要 2 × 64 KB = 128 KB 共享内存，超过单 block 99 KB 上限，编译期直接报 `OutOfResources`。
+
+</details>
+
+<details>
+<summary><b>7. L2 分组：关键看 B 能不能留在 L2</b></summary>
+
+- 行优先发射时，同一时刻 80 个 CTA 落在同一两行 tile 上，每算完一行 tile 都要把整张 B 读一遍。
+- B 能留在 L2（4096，32 MiB）：分不分组都一样。
+- B 留不住时，行优先的 B 重读量约为（N / 128）× B 的大小：
+
+  | 矩阵 | B 重读量 | 按 736 GB/s 搬运约需 | 计算本身约需（按 96.7 TF） | 结果 |
+  | :-- | --: | --: | --: | :-- |
+  | 8192² | 约 8.6 GB | 约 11.7 ms | 约 11.4 ms | 两者相当，只慢 3.9% |
+  | 12288² | 约 29 GB | 约 39 ms | 约 38 ms | 访存开始拖慢计算，慢 22.9% |
+
+- `GROUP_SIZE_M=8` 让 8 行 tile 共用同一批 B 列块，B 的重读次数降到约 1/8。
+
+</details>
+
+## IR 对照：`ttir` → `ttgir`
+
+摘自 `docs/ir/gemm_w4_s3.{ttir,ttgir}`（128×128×32，w=4，s=3）。
+
+`ttir`：块级张量，没有 warp 和共享内存的概念。`triton-shared` 这类跨硬件方案就是在这一层对接 MLIR Linalg。
+
 ```mlir
 %b_68   = tt.load %b_ptrs_52, %b_67, %cst : tensor<32x128x!tt.ptr<f16>>
 %acc_69 = tt.dot %a_61, %b_68, %acc_53, inputPrecision = tf32 :
             tensor<128x32xf16> * tensor<32x128xf16> -> tensor<128x128xf32>
 ```
 
-2. `ttgir` 层（经过 `ConvertTritonToTritonGPU`、`TritonGPUAccelerateMatmul`、`TritonGPUPipeline` 后注入硬件布局）：
+`inputPrecision = tf32` 是默认属性，只对 fp32 输入有意义，fp16 输入不受影响。
+
+`ttgir`：经过 `ConvertTritonToTritonGPU`、`TritonGPUAccelerateMatmul`、`TritonGPUPipeline` 后带上了硬件布局。
+
 ```mlir
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #mma      = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [2, 2], instrShape = [16, 8]}>
@@ -133,10 +284,24 @@ Function _fused_gemm_body:
 %b_126   = ttg.local_load %b_125 : ... -> tensor<32x128xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>
 %acc_127 = tt.dot %a_124, %b_126, %arg11 : ... -> tensor<128x128xf32, #mma>
 ```
-可以看到全局指针被加上 `#blocked` 合并访存布局，循环预取缓冲变成带 XOR Swizzle 的 `#shared` 多级共享内存描述符，累加器 `acc` 则直接以 `#mma`（对应 Ada Tensor Core `m16n8k16` 指令）布局驻留在线程寄存器中完成乘加与后续的 `Bias + ReLU` 尾声。
 
-## 目前已知的局限
+| 布局 | 含义 |
+| :--- | :--- |
+| `#blocked` | 全局读写的合并访存布局 |
+| `#shared` | 共享内存中的预取缓冲，带 XOR swizzle 避免 bank 冲突；`memdesc<2x...>` 即 2 份缓冲 |
+| `#mma` | 累加器直接以 Tensor Core 布局驻留在寄存器里，尾声的 Bias + ReLU 也在这个布局上完成 |
 
-1. 未改动编译器源码：本仓库工作在 Triton Python 内核层与编译产物（IR / PTX / cubin）分析层，尚未修改 Triton 编译器的 C++ / MLIR Pass，也还未将导出的 `ttir` 通过 `triton-shared` 接入另一个 `mlir-linalg-opt` 仓库跑通闭环。
-2. 超长序列 Softmax 并行度：当 `N > 8192` 时目前仍采用“单行绑定单个 CTA 串行扫完所有分块”且固定 `BLOCK_N=2048, num_warps=8`，在 `N >= 32768` 时吞吐落后于 `torch.softmax`；进一步优化需将单行拆给多个 CTA 并行归约。
-3. 硬件计数器与锁频：目前未安装 Nsight Compute（`ncu`）直接采集 `dram__bytes` 和 L2 命中率硬件指标，也未通过 `sudo nvidia-smi -lgc` 锁死 GPU 频率（目前采用交错重复取中位数及实时记录 SM Boost 频率来降低波动影响）。
+PTX 可以印证这个布局：
+
+- `gemm_w4_s3.ptx` 中有 64 条 `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` 和 16 条 `ldmatrix`；
+- 每个 warp 每个 K 步要算 (64/16) × (64/8) × (32/16) = 64 次 m16n8k16，与 PTX 中的 64 条正好对上；
+- w=8 版本每 warp 算 64×32，PTX 里是 32 条。
+
+## 已知局限
+
+1. **没有改动 Triton 编译器本身。** 工作在 kernel 层和产物分析层，没有修改 Triton 的 C++ / MLIR Pass；导出的 `ttir` 也还没通过 `triton-shared` 接到 `mlir-linalg-opt` 跑通闭环。
+2. **长序列 Softmax 第二遍读没命中 L2。** 改进方向：
+   - 控制同时在处理的行数（加大单 CTA 的 warp 数）；
+   - 一行能放进共享内存时（fp16 约 48K 以内）改成单遍；
+   - M 很小、CTA 数不够时，再把一行拆给多个 CTA 并行归约。
+3. **显存流量和 L2 命中率是估算的。** 没装 Nsight Compute，没有直接采集 `dram__bytes`、L2 命中率；GPU 没有锁频，SM 频率是每组测完后用 `nvidia-smi` 采样的。

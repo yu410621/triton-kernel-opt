@@ -101,9 +101,19 @@ def _softmax_chunked_online_kernel(
         tl.store(row_out_ptr + cols, out_tile.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def online_softmax(x: torch.Tensor, chunk_threshold: int = 8192) -> torch.Tensor:
-    """Adaptive dispatcher: single-block path for N <= threshold, 2-pass online path otherwise."""
+def online_softmax(
+    x: torch.Tensor,
+    chunk_threshold: int = 8192,
+    block_n: int = 2048,
+    num_warps: int = 8,
+) -> torch.Tensor:
+    """Adaptive dispatcher: single-block path for N <= threshold, 2-pass online path otherwise.
+
+    block_n / num_warps only affect the 2-pass path. num_warps sets how many CTAs fit on one SM,
+    i.e. how many rows are in flight, which decides whether the pass-2 re-read still hits L2.
+    """
     assert x.ndim == 2 and x.is_cuda, "Input must be a 2D CUDA tensor"
+    assert block_n > 0 and (block_n & (block_n - 1)) == 0, "block_n must be a power of 2"
     M, N = x.shape
     if N <= chunk_threshold:
         return single_block_softmax(x)
@@ -115,7 +125,7 @@ def online_softmax(x: torch.Tensor, chunk_threshold: int = 8192) -> torch.Tensor
         x.stride(0),
         out.stride(0),
         N,
-        BLOCK_N=2048,
-        num_warps=8,
+        BLOCK_N=block_n,
+        num_warps=num_warps,
     )
     return out
